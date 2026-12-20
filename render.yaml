@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: dcg-relay-server
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: ""
+    startCommand: "node server.js"
+    healthCheckPath: /health
+    envVars:
+      - key: RECONNECT_GRACE_SEC
+        value: "15"
+      - key: ROOM_IDLE_TIMEOUT_SEC
+        value: "600"
+      - key: HEARTBEAT_TIMEOUT_SEC
+        value: "35"
