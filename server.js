@@ -12,7 +12,10 @@ const crypto = require("crypto");
 // ============================================================================
 const PORT = parseInt(process.env.PORT || "8080", 10);
 const HOST = process.env.HOST || "0.0.0.0";
-const RECONNECT_GRACE_SEC = Math.max(1, parseInt(process.env.RECONNECT_GRACE_SEC || "15", 10));
+const RECONNECT_GRACE_SEC = Math.max(1, parseInt(process.env.RECONNECT_GRACE_SEC || "30", 10));
+const IDLE_TIMEOUT_SEC = Math.max(5, parseInt(process.env.IDLE_TIMEOUT_SEC || "60", 10));
+const IDLE_WARNING_REMAINING_SEC = Math.max(1, parseInt(process.env.IDLE_WARNING_REMAINING_SEC || "30", 10));
+const TURN_LIMIT_SEC = Math.max(10, parseInt(process.env.TURN_LIMIT_SEC || "180", 10));
 const ROOM_IDLE_TIMEOUT_SEC = Math.max(30, parseInt(process.env.ROOM_IDLE_TIMEOUT_SEC || "600", 10));
 const HEARTBEAT_TIMEOUT_SEC = Math.max(10, parseInt(process.env.HEARTBEAT_TIMEOUT_SEC || "35", 10));
 const ALLOW_SELF_MATCH = process.env.ALLOW_SELF_MATCH === "1";
@@ -596,6 +599,13 @@ function handleClientMessage(ws, rawText) {
         host: hostSlot,
         guest: null,
         resultConfirmed: false,
+        awaitingPlayer: -1,
+        awaitingSince: 0,
+        idleWarned: false,
+        turnPlayer: -1,
+        turnNumber: -1,
+        turnStartedAt: 0,
+        turnTimeoutSent: false,
       };
       rooms.set(code, room);
       ws.roomCode = code;
@@ -723,6 +733,43 @@ function handleClientMessage(ws, rawText) {
           ? data.innerPayload
           : JSON.stringify(data.innerPayload || {}),
       });
+      break;
+    }
+
+    case "MatchActivity": {
+      const code = ws.roomCode || String(data.roomCode || "").trim().toUpperCase();
+      const room = rooms.get(code);
+      if (!room || room.resultConfirmed || room.status !== "matched") return;
+      const isHost = room.host && room.host.ws === ws;
+      const isGuest = room.guest && room.guest.ws === ws;
+      if (!isHost && !isGuest) return;
+      const senderIdx = isHost ? 0 : 1;
+      const now = Date.now();
+      room.lastActivityAt = now;
+      if (isHost) {
+        const turnPlayer = sanitizeInt(data.turnPlayer, -2);
+        const turnNumber = sanitizeInt(data.turnNumber, -1);
+        if ((turnPlayer === 0 || turnPlayer === 1)
+          && (turnPlayer !== room.turnPlayer || (turnNumber >= 0 && turnNumber !== room.turnNumber))) {
+          room.turnPlayer = turnPlayer;
+          room.turnNumber = turnNumber;
+          room.turnStartedAt = now;
+          room.turnTimeoutSent = false;
+        }
+        const awaiting = sanitizeInt(data.awaitingPlayer, -2);
+        if (awaiting === -1 || awaiting === 0 || awaiting === 1) {
+          if (awaiting !== room.awaitingPlayer) {
+            room.awaitingPlayer = awaiting;
+            room.awaitingSince = now;
+            room.idleWarned = false;
+          }
+        }
+      }
+      const actionBy = sanitizeInt(data.actionBy, -1);
+      if (actionBy === senderIdx && room.awaitingPlayer === senderIdx) {
+        room.awaitingSince = now;
+        room.idleWarned = false;
+      }
       break;
     }
 
@@ -887,6 +934,13 @@ function createMatchedRoom(entryHost, entryGuest, queueType) {
     host: hostSlot,
     guest: guestSlot,
     resultConfirmed: false,
+    awaitingPlayer: -1,
+    awaitingSince: 0,
+    idleWarned: false,
+    turnPlayer: -1,
+    turnNumber: -1,
+    turnStartedAt: 0,
+    turnTimeoutSent: false,
   };
   rooms.set(code, room);
   entryHost.ws.roomCode = code;
@@ -967,6 +1021,64 @@ function runMatchmakingTick() {
           currentBand: entry.queueType === "ranked" ? computeRankedBand(elapsedSec) : 9999,
           queuedCount: q.length,
         });
+      }
+    }
+  }
+}
+
+function runMatchTimerTick() {
+  const now = Date.now();
+  for (const [code, room] of rooms) {
+    if (room.status !== "matched" || room.resultConfirmed) continue;
+    // 無操作タイムアウト（操作待ちプレイヤーが IDLE_TIMEOUT_SEC 操作しなければ敗北）
+    if ((room.awaitingPlayer === 0 || room.awaitingPlayer === 1) && room.awaitingSince > 0) {
+      const idleSlot = room.awaitingPlayer === 0 ? room.host : room.guest;
+      const peerSlot = room.awaitingPlayer === 0 ? room.guest : room.host;
+      // 切断中は再接続猶予側で処理する
+      if (idleSlot && idleSlot.connected) {
+        const elapsedSec = (now - room.awaitingSince) / 1000;
+        const remainingSec = Math.ceil(IDLE_TIMEOUT_SEC - elapsedSec);
+        if (!room.idleWarned && remainingSec <= IDLE_WARNING_REMAINING_SEC && remainingSec > 0) {
+          room.idleWarned = true;
+          if (idleSlot.ws && idleSlot.ws.open) {
+            idleSlot.ws.sendEnvelope("IdleWarning", {
+              roomCode: code,
+              player: room.awaitingPlayer,
+              remainingSec,
+              message: `一定時間操作がないため敗北になります（残り${remainingSec}秒）`,
+            });
+          }
+        }
+        if (elapsedSec >= IDLE_TIMEOUT_SEC) {
+          room.resultConfirmed = true;
+          const payload = {
+            roomCode: code,
+            winner: peerSlot ? peerSlot.playerIdx : 1 - room.awaitingPlayer,
+            loser: room.awaitingPlayer,
+            isRanked: room.isRanked,
+            reason: `${IDLE_TIMEOUT_SEC}秒間操作がなかったため敗北しました。`,
+          };
+          for (const slot of [room.host, room.guest]) {
+            if (slot && slot.ws && slot.ws.open) slot.ws.sendEnvelope("MatchTimeout", payload);
+          }
+          destroyRoom(code);
+          continue;
+        }
+      }
+    }
+    // ターン時間制限（超過したらホストへ自動ターン終了を指示）
+    if ((room.turnPlayer === 0 || room.turnPlayer === 1) && room.turnStartedAt > 0 && !room.turnTimeoutSent) {
+      if ((now - room.turnStartedAt) / 1000 >= TURN_LIMIT_SEC) {
+        room.turnTimeoutSent = true;
+        const payload = {
+          roomCode: code,
+          turnPlayer: room.turnPlayer,
+          turnNumber: room.turnNumber,
+          reason: `1ターンが${TURN_LIMIT_SEC}秒を超えたため、自動でターン終了します。`,
+        };
+        for (const slot of [room.host, room.guest]) {
+          if (slot && slot.ws && slot.ws.open) slot.ws.sendEnvelope("TurnTimeout", payload);
+        }
       }
     }
   }
@@ -1057,16 +1169,18 @@ server.on("upgrade", (req, socket) => {
 
 const mmTimer = setInterval(runMatchmakingTick, 1000);
 const hkTimer = setInterval(runHousekeepingTick, 10000);
+const matchTimer = setInterval(runMatchTimerTick, 1000);
 
 server.listen(PORT, HOST, () => {
   console.log(
-    `[DCG Relay] listening on ws://${HOST}:${PORT} (health: http://${HOST}:${PORT}/health, grace=${RECONNECT_GRACE_SEC}s, selfMatch=${ALLOW_SELF_MATCH})`
+    `[DCG Relay] listening on ws://${HOST}:${PORT} (health: http://${HOST}:${PORT}/health, grace=${RECONNECT_GRACE_SEC}s, idle=${IDLE_TIMEOUT_SEC}s, turnLimit=${TURN_LIMIT_SEC}s, selfMatch=${ALLOW_SELF_MATCH})`
   );
 });
 
 process.on("SIGTERM", () => {
   clearInterval(mmTimer);
   clearInterval(hkTimer);
+  clearInterval(matchTimer);
   for (const [, ws] of clients) ws.close(1001, "server_shutdown");
   server.close(() => process.exit(0));
 });

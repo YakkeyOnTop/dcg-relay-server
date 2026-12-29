@@ -9,8 +9,14 @@ services:
     healthCheckPath: /health
     envVars:
       - key: RECONNECT_GRACE_SEC
-        value: "15"
+        value: "30"
       - key: ROOM_IDLE_TIMEOUT_SEC
         value: "600"
       - key: HEARTBEAT_TIMEOUT_SEC
         value: "35"
+      - key: IDLE_TIMEOUT_SEC
+        value: "60"
+      - key: IDLE_WARNING_REMAINING_SEC
+        value: "30"
+      - key: TURN_LIMIT_SEC
+        value: "180"
