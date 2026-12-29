@@ -10,15 +10,24 @@ const crypto = require("crypto");
 // ============================================================================
 // 環境変数設定
 // ============================================================================
-const PORT = parseInt(process.env.PORT || "8080", 10);
+function envInt(name, fallback, min) {
+  const n = parseInt(process.env[name] || "", 10);
+  return Number.isFinite(n) ? Math.max(min, n) : fallback;
+}
+const PORT = envInt("PORT", 8080, 1);
 const HOST = process.env.HOST || "0.0.0.0";
-const RECONNECT_GRACE_SEC = Math.max(1, parseInt(process.env.RECONNECT_GRACE_SEC || "30", 10));
-const IDLE_TIMEOUT_SEC = Math.max(5, parseInt(process.env.IDLE_TIMEOUT_SEC || "60", 10));
-const IDLE_WARNING_REMAINING_SEC = Math.max(1, parseInt(process.env.IDLE_WARNING_REMAINING_SEC || "30", 10));
-const TURN_LIMIT_SEC = Math.max(10, parseInt(process.env.TURN_LIMIT_SEC || "180", 10));
-const ROOM_IDLE_TIMEOUT_SEC = Math.max(30, parseInt(process.env.ROOM_IDLE_TIMEOUT_SEC || "600", 10));
-const HEARTBEAT_TIMEOUT_SEC = Math.max(10, parseInt(process.env.HEARTBEAT_TIMEOUT_SEC || "35", 10));
+const RECONNECT_GRACE_SEC = envInt("RECONNECT_GRACE_SEC", 30, 1);
+const IDLE_TIMEOUT_SEC = envInt("IDLE_TIMEOUT_SEC", 60, 5);
+const IDLE_WARNING_REMAINING_SEC = envInt("IDLE_WARNING_REMAINING_SEC", 30, 1);
+const TURN_LIMIT_SEC = envInt("TURN_LIMIT_SEC", 180, 10);
+const ROOM_IDLE_TIMEOUT_SEC = envInt("ROOM_IDLE_TIMEOUT_SEC", 600, 30);
+const HEARTBEAT_TIMEOUT_SEC = envInt("HEARTBEAT_TIMEOUT_SEC", 35, 10);
 const ALLOW_SELF_MATCH = process.env.ALLOW_SELF_MATCH === "1";
+// 未適用ランク結果をSupabaseへ永続化するための任意設定（未設定なら中継サーバーのメモリ保持のみ）。
+// RELAY_SHARED_SECRET は Edge Function 側の同名シークレットと一致させること。
+const SUPABASE_FUNCTIONS_URL = String(process.env.SUPABASE_FUNCTIONS_URL || "").replace(/\/+$/, "");
+const RELAY_SHARED_SECRET = String(process.env.RELAY_SHARED_SECRET || "");
+const PENDING_RANK_TTL_MS = envInt("PENDING_RANK_TTL_SEC", 7 * 24 * 3600, 60) * 1000;
 
 const PROTOCOL_VERSION = 1;
 const MAX_FRAME_BYTES = 2 * 1024 * 1024; // 2 MB（StateSync JSON 転送用）
@@ -248,7 +257,8 @@ class SimpleWebSocket {
     }
     this.rateCount++;
     if (this.rateCount > MAX_MSGS_PER_SEC) {
-      this.sendEnvelope("Error", {
+      // エラー通知自体で増幅しないよう、超過した最初の1件だけ通知する
+      if (this.rateCount === MAX_MSGS_PER_SEC + 1) this.sendEnvelope("Error", {
         code: "RATE_LIMIT",
         message: "短時間に大量のメッセージが送信されたため制限されました。",
       });
@@ -275,6 +285,10 @@ const clients = new Map(); // id -> SimpleWebSocket
 const rooms = new Map(); // roomCode -> Room
 const rankedQueue = []; // QueueEntry[]
 const freeQueue = []; // QueueEntry[]
+// 未適用ランク結果: playerId -> Map(matchId -> result)
+// 切断した敗者がタブを閉じても、次回 Register 時に渡してレートへ反映させるための記録。
+// クライアントが適用後に AckPendingRankResults を送ると削除される（適用済みIDはクライアント側にも保存され二重適用を防ぐ）。
+const pendingRankResults = new Map();
 
 function generateRoomCode() {
   for (let attempt = 0; attempt < 50; attempt++) {
@@ -348,6 +362,8 @@ function createRoomSlot(ws, playerIdx, playerId, playerName, rating, tier, deckN
     reconnectToken: generateToken(),
     connected: true,
     graceTimer: null,
+    disconnectedAt: 0,
+    graceExpired: false,
     resultReport: null,
   };
 }
@@ -356,6 +372,10 @@ function destroyRoom(roomCode) {
   const room = rooms.get(roomCode);
   if (!room) return;
   rooms.delete(roomCode);
+  if (room.resultConfirmTimer) {
+    clearTimeout(room.resultConfirmTimer);
+    room.resultConfirmTimer = null;
+  }
   for (const slot of [room.host, room.guest]) {
     if (!slot) continue;
     if (slot.graceTimer) {
@@ -367,6 +387,73 @@ function destroyRoom(roomCode) {
       slot.ws.role = "";
     }
   }
+}
+
+
+function recordPendingRankResults(room, winnerIdx, isDraw, reason, bothLose = false) {
+  if (!room || !room.isRanked || !room.host || !room.guest) return;
+  const slots = [room.host, room.guest];
+  for (const slot of slots) {
+    const peer = slot === room.host ? room.guest : room.host;
+    const result = {
+      matchId: room.matchId,
+      playerId: slot.playerId,
+      playerWon: !bothLose && !isDraw && slot.playerIdx === winnerIdx,
+      isDraw: Boolean(isDraw),
+      opponentName: peer.playerName,
+      opponentRating: peer.rating,
+      opponentTier: peer.tier,
+      reason: String(reason || "").slice(0, 160),
+      createdAt: Date.now(),
+    };
+    if (!pendingRankResults.has(slot.playerId)) pendingRankResults.set(slot.playerId, new Map());
+    pendingRankResults.get(slot.playerId).set(room.matchId, result);
+    // 接続中の相手にはその場でも渡す（試合中ならクライアント側で決着表示時に適用される）
+    if (slot.connected && slot.ws && slot.ws.open) {
+      slot.ws.sendEnvelope("PendingRankResults", { results: [result] });
+    }
+  }
+  reportPendingRankResultsToSupabase(room, winnerIdx, isDraw, reason, bothLose);
+}
+
+// Supabase Edge Function へ未適用結果を永続化する（任意設定・失敗しても対戦は止めない）。
+function reportPendingRankResultsToSupabase(room, winnerIdx, isDraw, reason, bothLose) {
+  if (!SUPABASE_FUNCTIONS_URL || !RELAY_SHARED_SECRET) return;
+  const slots = [room.host, room.guest];
+  const results = slots.map((slot) => {
+    const peer = slot === room.host ? room.guest : room.host;
+    return {
+      match_id: room.matchId,
+      legacy_player_id: slot.playerId,
+      player_won: !bothLose && !isDraw && slot.playerIdx === winnerIdx,
+      is_draw: Boolean(isDraw),
+      opponent_name: peer.playerName,
+      opponent_rating: peer.rating,
+      reason: String(reason || "").slice(0, 160),
+    };
+  });
+  try {
+    fetch(SUPABASE_FUNCTIONS_URL + "/v1/rank/pending-report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-relay-secret": RELAY_SHARED_SECRET },
+      body: JSON.stringify({ results }),
+    }).catch(() => {});
+  } catch (_) {}
+}
+
+function sendPendingRankResults(ws) {
+  const map = pendingRankResults.get(ws.playerId);
+  const now = Date.now();
+  const results = [];
+  if (map) {
+    for (const [matchId, r] of map) {
+      if (now - r.createdAt > PENDING_RANK_TTL_MS) map.delete(matchId);
+      else results.push(r);
+    }
+    if (map.size === 0) pendingRankResults.delete(ws.playerId);
+  }
+  // 空でも必ず送る（クライアントがキュー参加前に未適用結果の適用完了を待てるように）
+  ws.sendEnvelope("PendingRankResults", { results });
 }
 
 function notifyMatchFound(room) {
@@ -412,6 +499,92 @@ function notifyMatchFound(room) {
   }
 }
 
+// 勝敗報告が片方だけ届いた状態で確定させる（報告者の結果を採用）。
+// 相手が短時間で再接続して報告すれば、通常の両者合意が先に成立する。
+function scheduleResultConfirm(room, code, reporterSlot, peerSlot) {
+  if (!reporterSlot || !reporterSlot.resultReport) return;
+  if (room.resultConfirmTimer) clearTimeout(room.resultConfirmTimer);
+  room.resultConfirmTimer = setTimeout(() => {
+    if (!rooms.has(code) || room.resultConfirmed) return;
+    room.resultConfirmed = true;
+    recordPendingRankResults(room, reporterSlot.resultReport.winner, reporterSlot.resultReport.isDraw, reporterSlot.resultReport.winReason || "決着");
+    const payload = {
+      roomCode: code,
+      matchId: room.matchId,
+      agreed: true,
+      winner: reporterSlot.resultReport.winner,
+      isDraw: reporterSlot.resultReport.isDraw,
+      winReason: reporterSlot.resultReport.winReason || "決着",
+      byForfeit: false,
+      reason: "相手が結果送信前に切断したため、記録済みの結果で確定しました。",
+    };
+    for (const sl of [room.host, room.guest]) {
+      if (sl && sl.ws && sl.ws.open) sl.ws.sendEnvelope("MatchResultConfirmed", payload);
+    }
+    destroyRoom(code);
+  }, Math.min(3000, RECONNECT_GRACE_SEC * 1000));
+}
+
+function confirmResultFromReport(room, code, reporterSlot) {
+  if (room.resultConfirmed || !reporterSlot || !reporterSlot.resultReport) return;
+  room.resultConfirmed = true;
+  recordPendingRankResults(room, reporterSlot.resultReport.winner, reporterSlot.resultReport.isDraw, reporterSlot.resultReport.winReason || "決着");
+  const payload = {
+    roomCode: code,
+    matchId: room.matchId,
+    agreed: true,
+    winner: reporterSlot.resultReport.winner,
+    isDraw: reporterSlot.resultReport.isDraw,
+    winReason: reporterSlot.resultReport.winReason || "決着",
+    byForfeit: false,
+    reason: "記録済みの対戦結果で確定しました。",
+  };
+  for (const sl of [room.host, room.guest]) {
+    if (sl && sl.ws && sl.ws.open) sl.ws.sendEnvelope("MatchResultConfirmed", payload);
+  }
+  destroyRoom(code);
+}
+
+// 再接続猶予が切れたスロットの処理。相手も切断中なら部屋を即破棄せず、
+// 相手の猶予も切れるか、相手が復帰した時点で不戦勝を確定する（両者同時切断対策）。
+function handleGraceExpired(room, code, mySlot, peerSlot) {
+  if (!rooms.has(code) || mySlot.connected || room.resultConfirmed) return;
+  const reporter = mySlot.resultReport ? mySlot : (peerSlot && peerSlot.resultReport ? peerSlot : null);
+  if (reporter) {
+    confirmResultFromReport(room, code, reporter);
+    return;
+  }
+  if (peerSlot && peerSlot.connected && peerSlot.ws && peerSlot.ws.open) {
+    room.resultConfirmed = true;
+    recordPendingRankResults(room, peerSlot.playerIdx, false, "相手の切断による不戦勝");
+    peerSlot.ws.sendEnvelope("PeerForfeited", {
+      roomCode: code,
+      matchId: room.matchId,
+      winner: peerSlot.playerIdx,
+      isRanked: room.isRanked,
+      reason: `相手が切断し${RECONNECT_GRACE_SEC}秒以内に再接続できなかったため、不戦勝となります。`,
+    });
+    destroyRoom(code);
+    return;
+  }
+  mySlot.graceExpired = true;
+  if (peerSlot && peerSlot.graceExpired) {
+    // 両者とも復帰しなかった場合は両者敗北として記録する（切断でレートを守れないように）
+    room.resultConfirmed = true;
+    recordPendingRankResults(room, -1, false, "両者とも切断し再接続しなかったため敗北", true);
+    destroyRoom(code);
+  }
+}
+
+function startGraceTimer(room, code, mySlot, peerSlot) {
+  if (mySlot.graceTimer) clearTimeout(mySlot.graceTimer);
+  mySlot.graceExpired = false;
+  mySlot.graceTimer = setTimeout(
+    () => handleGraceExpired(room, code, mySlot, peerSlot),
+    RECONNECT_GRACE_SEC * 1000
+  );
+}
+
 function detachClientFromRoom(ws, explicitLeave, leaveReason) {
   if (!ws || !ws.roomCode) return;
   const code = ws.roomCode;
@@ -428,6 +601,7 @@ function detachClientFromRoom(ws, explicitLeave, leaveReason) {
   const peerSlot = isHost ? room.guest : room.host;
   mySlot.ws = null;
   mySlot.connected = false;
+  mySlot.disconnectedAt = Date.now();
 
   // 相手がまだいない待機部屋なら即破棄
   if (room.status === "waiting" || !peerSlot) {
@@ -448,11 +622,27 @@ function detachClientFromRoom(ws, explicitLeave, leaveReason) {
     return;
   }
 
+  // どちらかが勝敗報告済みなら、不戦勝に上書きせず記録済みの結果で確定する。
+  // （決着直後に片方が先に退室／切断しても、相手のランク確定が宙に浮かないため）
+  const reporter = mySlot.resultReport ? mySlot : (peerSlot.resultReport ? peerSlot : null);
+  if (reporter) {
+    if (explicitLeave) {
+      confirmResultFromReport(room, code, reporter);
+    } else {
+      // 相手が再接続して報告する猶予を少しだけ残して確定する
+      scheduleResultConfirm(room, code, reporter, peerSlot);
+    }
+    return;
+  }
+
   // 明示的な退出（キャンセル／降参後の退室など）なら猶予なしで即通知
   if (explicitLeave) {
+    room.resultConfirmed = true;
+    recordPendingRankResults(room, peerSlot.playerIdx, false, leaveReason || "相手が対戦から退出しました。");
     if (peerSlot.ws && peerSlot.ws.open) {
       peerSlot.ws.sendEnvelope("PeerLeft", {
         roomCode: code,
+        matchId: room.matchId,
         isForfeit: true,
         winner: peerSlot.playerIdx,
         reason: leaveReason || "相手が対戦から退出しました。",
@@ -462,57 +652,16 @@ function detachClientFromRoom(ws, explicitLeave, leaveReason) {
     return;
   }
 
-  // 相手も同時に切断していれば即破棄
-  if (!peerSlot.connected) {
-    destroyRoom(code);
-    return;
-  }
-
-  // すでに相手側が勝敗報告を送っていた場合（試合終了直後のクライアント切断対策）：短時間で確定
-  if (peerSlot.resultReport && !mySlot.resultReport) {
-    if (mySlot.graceTimer) clearTimeout(mySlot.graceTimer);
-    mySlot.graceTimer = setTimeout(() => {
-      if (!rooms.has(code) || room.resultConfirmed || mySlot.connected) return;
-      room.resultConfirmed = true;
-      if (peerSlot.ws && peerSlot.ws.open) {
-        peerSlot.ws.sendEnvelope("MatchResultConfirmed", {
-          roomCode: code,
-          agreed: true,
-          winner: peerSlot.resultReport.winner,
-          isDraw: peerSlot.resultReport.isDraw,
-          winReason: peerSlot.resultReport.winReason || "決着",
-          byForfeit: false,
-          reason: "相手が結果送信前に切断したため、記録済みの結果で確定しました。",
-        });
-      }
-      destroyRoom(code);
-    }, Math.min(3000, RECONNECT_GRACE_SEC * 1000));
-    return;
-  }
-
-  // 対戦中の予期せぬ切断 → 再接続猶予期間を開始
-  if (peerSlot.ws && peerSlot.ws.open) {
+  // 対戦中の予期せぬ切断 → 再接続猶予期間を開始。
+  // 相手も切断中の場合も即破棄せず、各自の猶予で判定する（両者同時切断でも復帰可能に）。
+  if (peerSlot.connected && peerSlot.ws && peerSlot.ws.open) {
     peerSlot.ws.sendEnvelope("PeerDisconnectedTemp", {
       roomCode: code,
       graceSeconds: RECONNECT_GRACE_SEC,
       message: `相手の通信が不安定です。再接続を待っています（最大${RECONNECT_GRACE_SEC}秒）…`,
     });
   }
-
-  if (mySlot.graceTimer) clearTimeout(mySlot.graceTimer);
-  mySlot.graceTimer = setTimeout(() => {
-    if (!rooms.has(code) || mySlot.connected || room.resultConfirmed) return;
-    room.resultConfirmed = true;
-    if (peerSlot.ws && peerSlot.ws.open) {
-      peerSlot.ws.sendEnvelope("PeerForfeited", {
-        roomCode: code,
-        winner: peerSlot.playerIdx,
-        isRanked: room.isRanked,
-        reason: `相手が切断し${RECONNECT_GRACE_SEC}秒以内に再接続できなかったため、不戦勝となります。`,
-      });
-    }
-    destroyRoom(code);
-  }, RECONNECT_GRACE_SEC * 1000);
+  startGraceTimer(room, code, mySlot, peerSlot);
 }
 
 // ============================================================================
@@ -570,6 +719,7 @@ function handleClientMessage(ws, rawText) {
         reconnectGraceSec: RECONNECT_GRACE_SEC,
         onlinePlayers: clients.size,
       });
+      sendPendingRankResults(ws);
       break;
     }
 
@@ -606,6 +756,7 @@ function handleClientMessage(ws, rawText) {
         turnNumber: -1,
         turnStartedAt: 0,
         turnTimeoutSent: false,
+        clockPaused: false,
       };
       rooms.set(code, room);
       ws.roomCode = code;
@@ -736,6 +887,15 @@ function handleClientMessage(ws, rawText) {
       break;
     }
 
+    case "AckPendingRankResults": {
+      const map = pendingRankResults.get(ws.playerId);
+      if (map && Array.isArray(data.matchIds)) {
+        for (const id of data.matchIds) map.delete(String(id));
+        if (map.size === 0) pendingRankResults.delete(ws.playerId);
+      }
+      break;
+    }
+
     case "MatchActivity": {
       const code = ws.roomCode || String(data.roomCode || "").trim().toUpperCase();
       const room = rooms.get(code);
@@ -756,12 +916,18 @@ function handleClientMessage(ws, rawText) {
           room.turnStartedAt = now;
           room.turnTimeoutSent = false;
         }
+        if (typeof data.clockPaused === "boolean") room.clockPaused = data.clockPaused;
         const awaiting = sanitizeInt(data.awaitingPlayer, -2);
         if (awaiting === -1 || awaiting === 0 || awaiting === 1) {
           if (awaiting !== room.awaitingPlayer) {
             room.awaitingPlayer = awaiting;
             room.awaitingSince = now;
             room.idleWarned = false;
+          }
+          if (awaiting === -1) {
+            // 操作待ちなし＝決着済み。ターン制限も止める（決着後の TurnTimeout 誤送防止）
+            room.turnPlayer = -1;
+            room.turnStartedAt = 0;
           }
         }
       }
@@ -790,15 +956,23 @@ function handleClientMessage(ws, rawText) {
         winReason: String(data.winReason || "").slice(0, 120),
       };
 
-      if (peerSlot && peerSlot.resultReport) {
+      if (peerSlot && !peerSlot.connected && !peerSlot.resultReport) {
+        // 相手が結果送信前に切断中：猶予切れの不戦勝で上書きせず、記録済み結果で確定する
+        scheduleResultConfirm(room, code, mySlot, peerSlot);
+      } else if (peerSlot && peerSlot.resultReport) {
         room.resultConfirmed = true;
         const agreed =
           mySlot.resultReport.winner === peerSlot.resultReport.winner &&
           mySlot.resultReport.isDraw === peerSlot.resultReport.isDraw;
 
+        if (agreed) {
+          recordPendingRankResults(room, room.host.resultReport.winner, room.host.resultReport.isDraw,
+            room.host.resultReport.winReason || peerSlot.resultReport.winReason || "決着");
+        }
         const payload = agreed
           ? {
               roomCode: code,
+              matchId: room.matchId,
               agreed: true,
               winner: room.host.resultReport.winner,
               isDraw: room.host.resultReport.isDraw,
@@ -808,6 +982,7 @@ function handleClientMessage(ws, rawText) {
             }
           : {
               roomCode: code,
+              matchId: room.matchId,
               agreed: false,
               winner: -1,
               isDraw: false,
@@ -850,17 +1025,48 @@ function handleClientMessage(ws, rawText) {
         return;
       }
 
+      // 別部屋／キューに残ったまま復帰すると二重所属になるため先に離脱する
+      removeFromQueues(ws, false);
+      if (ws.roomCode && ws.roomCode !== code) {
+        detachClientFromRoom(ws, true, "再接続のため移動しました。");
+      }
+      if (!rooms.has(code)) {
+        sendError(ws, "RESUME_FAILED", "再接続先の対戦セッションはすでに終了しています。");
+        return;
+      }
+
       if (targetSlot.graceTimer) {
         clearTimeout(targetSlot.graceTimer);
         targetSlot.graceTimer = null;
       }
       if (targetSlot.ws && targetSlot.ws !== ws && targetSlot.ws.open) {
+        // 置き換えられた旧接続が自動再接続で奪い返し合わないよう、理由を通知してから閉じる
         targetSlot.ws.roomCode = "";
+        targetSlot.ws.role = "";
+        targetSlot.ws.sendEnvelope("Error", {
+          code: "SESSION_REPLACED",
+          message: "別の接続から再接続されたため、この接続は終了しました。",
+        });
         targetSlot.ws.close(1000, "replaced_by_reconnect");
       }
 
+      const nowMs = Date.now();
+      const dcDurationMs = targetSlot.disconnectedAt > 0 ? Math.max(0, nowMs - targetSlot.disconnectedAt) : 0;
       targetSlot.ws = ws;
       targetSlot.connected = true;
+      targetSlot.disconnectedAt = 0;
+      targetSlot.graceExpired = false;
+      // 切断中はタイマーを一時停止していた分だけ開始時刻をずらす（復帰直後の即敗北防止）
+      if (dcDurationMs > 0) {
+        if (room.awaitingSince > 0) {
+          room.awaitingSince = Math.min(nowMs, room.awaitingSince + dcDurationMs);
+          room.idleWarned = false;
+        }
+        if (room.turnStartedAt > 0) {
+          room.turnStartedAt = Math.min(nowMs, room.turnStartedAt + dcDurationMs);
+          if ((nowMs - room.turnStartedAt) / 1000 < TURN_LIMIT_SEC) room.turnTimeoutSent = false;
+        }
+      }
       ws.roomCode = code;
       ws.role = targetSlot.role;
       ws.playerId = targetSlot.playerId;
@@ -877,6 +1083,10 @@ function handleClientMessage(ws, rawText) {
       ws.sendEnvelope("SessionResumed", resumedPayload);
       if (peerSlot && peerSlot.connected && peerSlot.ws && peerSlot.ws.open) {
         peerSlot.ws.sendEnvelope("SessionResumed", resumedPayload);
+      }
+      // 両者切断中に相手の猶予だけ先に切れていた場合は、復帰した側の不戦勝で確定する
+      if (peerSlot && !peerSlot.connected && peerSlot.graceExpired && !room.resultConfirmed) {
+        handleGraceExpired(room, code, peerSlot, targetSlot);
       }
       break;
     }
@@ -941,6 +1151,7 @@ function createMatchedRoom(entryHost, entryGuest, queueType) {
     turnNumber: -1,
     turnStartedAt: 0,
     turnTimeoutSent: false,
+    clockPaused: false,
   };
   rooms.set(code, room);
   entryHost.ws.roomCode = code;
@@ -1026,10 +1237,24 @@ function runMatchmakingTick() {
   }
 }
 
+let lastMatchTimerTickAt = Date.now();
 function runMatchTimerTick() {
   const now = Date.now();
+  const tickDeltaMs = Math.max(0, now - lastMatchTimerTickAt);
+  lastMatchTimerTickAt = now;
   for (const [code, room] of rooms) {
     if (room.status !== "matched" || room.resultConfirmed) continue;
+    // どちらかが切断中（再接続猶予中）は無操作・ターン制限を一時停止する。
+    // 切断中の相手を勝者にする MatchTimeout や、復帰直後の即敗北を防ぐため。
+    if ((room.host && !room.host.connected) || (room.guest && !room.guest.connected)) continue;
+    // 演出中（ホスト報告）はサーバー時計も止める（表示上残りがあるのに敗北しないため）
+    if (room.clockPaused) {
+      if (room.awaitingSince > 0) room.awaitingSince += tickDeltaMs;
+      if (room.turnStartedAt > 0) room.turnStartedAt += tickDeltaMs;
+      continue;
+    }
+    // 勝敗報告が届いていれば決着済みとしてタイマーを止める
+    if ((room.host && room.host.resultReport) || (room.guest && room.guest.resultReport)) continue;
     // 無操作タイムアウト（操作待ちプレイヤーが IDLE_TIMEOUT_SEC 操作しなければ敗北）
     if ((room.awaitingPlayer === 0 || room.awaitingPlayer === 1) && room.awaitingSince > 0) {
       const idleSlot = room.awaitingPlayer === 0 ? room.host : room.guest;
@@ -1051,8 +1276,11 @@ function runMatchTimerTick() {
         }
         if (elapsedSec >= IDLE_TIMEOUT_SEC) {
           room.resultConfirmed = true;
+          recordPendingRankResults(room, peerSlot ? peerSlot.playerIdx : 1 - room.awaitingPlayer, false,
+            `${IDLE_TIMEOUT_SEC}秒間操作がなかったため敗北しました。`);
           const payload = {
             roomCode: code,
+            matchId: room.matchId,
             winner: peerSlot ? peerSlot.playerIdx : 1 - room.awaitingPlayer,
             loser: room.awaitingPlayer,
             isRanked: room.isRanked,
@@ -1095,11 +1323,13 @@ function runHousekeepingTick() {
   // 放置部屋のクリーンアップ
   for (const [code, room] of rooms) {
     if (now - room.lastActivityAt > ROOM_IDLE_TIMEOUT_SEC * 1000) {
-      if (room.host && room.host.ws && room.host.ws.open) {
-        room.host.ws.sendEnvelope("Error", {
-          code: "ROOM_EXPIRED",
-          message: "一定時間操作がなかったため部屋が閉じられました。",
-        });
+      for (const slot of [room.host, room.guest]) {
+        if (slot && slot.ws && slot.ws.open) {
+          slot.ws.sendEnvelope("Error", {
+            code: "ROOM_EXPIRED",
+            message: "一定時間操作がなかったため部屋が閉じられました。",
+          });
+        }
       }
       destroyRoom(code);
     }
@@ -1125,6 +1355,7 @@ const server = http.createServer((req, res) => {
         activeRooms: rooms.size,
         rankedQueue: rankedQueue.length,
         freeQueue: freeQueue.length,
+        pendingRankPlayers: pendingRankResults.size,
       })
     );
     return;
@@ -1169,7 +1400,8 @@ server.on("upgrade", (req, socket) => {
 
 const mmTimer = setInterval(runMatchmakingTick, 1000);
 const hkTimer = setInterval(runHousekeepingTick, 10000);
-const matchTimer = setInterval(runMatchTimerTick, 1000);
+// 警告（残り30秒）とタイムアウト判定の遅れを抑えるため250ms間隔で判定する
+const matchTimer = setInterval(runMatchTimerTick, 250);
 
 server.listen(PORT, HOST, () => {
   console.log(
