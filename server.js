@@ -1162,6 +1162,34 @@ function createMatchedRoom(entryHost, entryGuest, queueType) {
   notifyMatchFound(room);
 }
 
+
+// 同じランク帯（ティア）に待機中の相手が1人もいないランクキュー参加者は、
+// 30秒待たせず速やかにbot戦へ切り替えるようクライアントへ通知し、キューから外す。
+// 参加直後に即判定すると先着者が必ず単独判定になり人間同士が永久にマッチしないため、
+// 同ティアの相手が参加してくる猶予として短い待ち時間だけ置く。
+const RANKED_BOT_FALLBACK_GRACE_MS = 3000;
+function dispatchRankedBotFallbacks() {
+  const now = Date.now();
+  for (let i = rankedQueue.length - 1; i >= 0; i--) {
+    const entry = rankedQueue[i];
+    if (!entry.ws || !entry.ws.open) continue;
+    if (now - entry.joinedAt < RANKED_BOT_FALLBACK_GRACE_MS) continue;
+    const myTier = getTierFromRating(entry.rating);
+    const hasSameTierPeer = rankedQueue.some((other) =>
+      other !== entry && other.ws && other.ws.open
+      && getTierFromRating(other.rating) === myTier
+      && canPairEntries(entry, other));
+    if (hasSameTierPeer) continue;
+    rankedQueue.splice(i, 1);
+    entry.ws.queueEntry = null;
+    entry.ws.sendEnvelope("RankedBotFallback", {
+      queueType: "ranked",
+      tier: myTier,
+      reason: "no_same_tier_waiting",
+    });
+  }
+}
+
 function runMatchmakingTick() {
   const now = Date.now();
 
@@ -1203,6 +1231,9 @@ function runMatchmakingTick() {
       matchedAny = true;
     }
   }
+
+  // 1.5) 同ティア待機者がいない参加者は即bot戦へ
+  dispatchRankedBotFallbacks();
 
   // 2) フリー対戦キュー：レート制限なしで先着順マッチ
   matchedAny = true;
